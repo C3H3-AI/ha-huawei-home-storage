@@ -235,8 +235,17 @@ async def upload_stream(
     file_id = str(items[0].get("fileId"))
     session_id = str(items[0].get("sessionId"))
 
-    durl = client._data_base()  # noqa: SLF001
-    base_headers = client._data_headers()  # noqa: SLF001
+    def _data_endpoints() -> tuple[str, dict[str, str]]:
+        """每次发送前重取数据通道地址与头部。
+
+        ⚠️ 必须重取而不是开头算一次（2026-12-31 修）：数据通道 token 只有
+        几十秒寿命。备份 tar 有 3+ GB，分块要传好几分钟，中途 token 过期后
+        会返回 HTTP 401，而原来的实现只在**函数开头**取一次凭据，整条上传
+        就死在半路（日志：备份上传失败：上传分块失败 HTTP 401）。
+        换票后端口也可能变（设备按 client 会话分配隧道端口），所以地址也要重取。
+        """
+        return client._data_base(), client._data_headers()  # noqa: SLF001
+
     dest_encoded = encode_device_path(dest_path)
 
     # ⚠️ 文件名必须百分号编码（2026-10-29 修）：
@@ -287,25 +296,58 @@ async def upload_stream(
             "usb": "false",
             "viewPath": view_path,
         }
-        headers = {
-            **base_headers,
-            "Content-Disposition": f'attachment;filename="{fname_quoted}"',
-            "Content-Type": "application/octet-stream",
-            "Dest-File": dest_encoded,
-            "X-Session-ID": session_id,
-            "Content-Range": f"bytes {start}-{end}/{total_size}",
-            # ⚠️ 必需：去掉即 500（实测）
-            "Expect": "100-continue",
-        }
         # 大块给足超时；小块至少 120s
         timeout = aiohttp.ClientTimeout(total=max(300, len(chunk) // 2000))
-        async with client._session.post(  # noqa: SLF001
-            f"{durl}/upload", params=query, headers=headers, data=chunk, timeout=timeout
-        ) as resp:
-            text = await resp.text()
-        if resp.status not in (200, 201):
-            raise TransferError(f"上传分块失败 HTTP {resp.status}: {text[:140]}")
-        if resp.status == 200:
+
+        # ⚠️ 401/403 必须换票重试（2026-12-31 修）：
+        # 数据通道 token 只有几十秒寿命，大文件传到中途必然过期。原来这里
+        # 收到非 200 直接 raise，于是 3+ GB 的备份**每一份都死在半路**
+        # （12-30 起云端备份全灭，本地却一直成功，就是这个原因）。
+        # 换票后重发**同一分块**即可续传：openresty 按 Content-Range 接收，
+        # 已落盘的块不必重传，所以最大代价只是重发当前这一块。
+        auth_retries = 2
+        for attempt in range(auth_retries + 1):
+            durl, base_headers = _data_endpoints()
+            headers = {
+                **base_headers,
+                "Content-Disposition": f'attachment;filename="{fname_quoted}"',
+                "Content-Type": "application/octet-stream",
+                "Dest-File": dest_encoded,
+                "X-Session-ID": session_id,
+                "Content-Range": f"bytes {start}-{end}/{total_size}",
+                # ⚠️ 必需：去掉即 500（实测）
+                "Expect": "100-continue",
+            }
+            async with client._session.post(  # noqa: SLF001
+                f"{durl}/upload",
+                params=query,
+                headers=headers,
+                data=chunk,
+                timeout=timeout,
+            ) as resp:
+                text = await resp.text()
+                status = resp.status
+            if status not in (401, 403):
+                break
+            if attempt >= auth_retries:
+                raise TransferError(
+                    f"上传分块失败 HTTP {status}（已换票重试 {auth_retries} 次）: "
+                    f"{text[:140]}"
+                )
+            _LOGGER.debug(
+                "上传分块 HTTP %s，换票后重试第 %s 次（offset=%s）",
+                status,
+                attempt + 1,
+                start,
+            )
+            try:
+                # 强制换票（内含锁与认证重试）；刷新失败就沿用旧凭据再试一次
+                await client.async_refresh_credentials()
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("换票失败，沿用旧凭据重试: %s", err)
+        if status not in (200, 201):
+            raise TransferError(f"上传分块失败 HTTP {status}: {text[:140]}")
+        if status == 200:
             import json as _json  # noqa: PLC0415
 
             try:
