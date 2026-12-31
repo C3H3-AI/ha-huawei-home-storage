@@ -390,5 +390,41 @@ class FilenameSanitizeTest(unittest.TestCase):
                         "编码后必须全 ASCII")
 
 
+
+class AuthExpiryRetryTest(unittest.TestCase):
+    """分块上传中途凭据过期（HTTP 401/403）必须换票重试，不能直接失败。
+
+    ⚠️ 2026-12-31 实测故障：数据通道 token 只有几十秒寿命，而备份 tar 有
+    3+ GB，分块要传好几分钟。原来的 `_send` 收到非 200/201 直接 raise，
+    整份上传死在半路，结果是**每一次自动备份都只落到本地**（日志：
+    备份上传失败：上传分块失败 HTTP 401）。
+
+    这几个断言守的是「不报错的坏」：单看日志只会看到一条普通的
+    「上传失败」，看不出根因是 token 时效，而本地 agent 成功还会让
+    HA 显示备份完成 —— 云端其实一份都没上去。
+    """
+
+    def test_send_retries_after_refreshing_credentials(self):
+        src = _func_source(TRANSFER, "upload_stream")
+        self.assertIn("async_refresh_credentials", src,
+                      "401/403 后没有换票重试，大文件上传必死在半路")
+        self.assertIn("(401, 403)", src,
+                      "重试条件应只针对凭据过期（401/403），别把 5xx 也吞掉")
+        self.assertIn("auth_retries", src, "需要有重试次数上限，不能无限重试")
+
+    def test_retry_recomputes_data_endpoint(self):
+        """换票后数据地址/头部必须重取，不能用开头算好的那份。"""
+        src = _func_source(TRANSFER, "upload_stream")
+        self.assertNotIn("durl = client._data_base()",
+                         src.replace("durl, base_headers = _data_endpoints()", ""),
+                         "端点必须在每次发送前重取（换票后端口可能变）")
+        self.assertIn("_data_endpoints", src)
+
+    def test_retry_resends_same_chunk(self):
+        """重试重发的是同一分块（靠 Content-Range 续传），不是整份重传。"""
+        src = _func_source(TRANSFER, "upload_stream")
+        self.assertIn("Content-Range", src)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
